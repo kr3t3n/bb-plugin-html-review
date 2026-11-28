@@ -329,8 +329,8 @@ export function reviewLayer(nonce: string): void {
     (pop.querySelector(".k") as HTMLElement).textContent = opts.label;
     const mac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
     (pop.querySelector(".keys") as HTMLElement).textContent = mac
-      ? "↵ save · ⌘↵ save and send · ⇧Tab new line"
-      : "Enter save · Ctrl+Enter save and send · Shift+Tab new line";
+      ? "↵ save · ⌘↵ save and send · ⇧↵ new line"
+      : "Enter save · Ctrl+Enter save and send · Shift+Enter new line";
     const ta = pop.querySelector("textarea") as HTMLTextAreaElement;
     ta.value = opts.value;
     const save = (send = false) => {
@@ -367,9 +367,7 @@ export function reviewLayer(nonce: string): void {
         e.preventDefault();
         ta.setRangeText("\n", ta.selectionStart, ta.selectionEnd, "end");
       };
-      if (e.key === "Tab" && e.shiftKey) {
-        newLine();
-      } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
         save(true);
       } else if (e.key === "Enter" && e.shiftKey) {
