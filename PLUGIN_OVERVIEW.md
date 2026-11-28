@@ -4,6 +4,8 @@ Comment on an HTML page while you look at it, then send the comments to your age
 
 - HTML files you open in the side panel show in HTML Review, with a small toolbar above the page.
 - Three ways to comment: click an element, select text, or drag a box over an area.
+- **Edit** mode: click any text on the page and type. Enter saves the change, Shift+Enter adds a line and Escape undoes it. Changes go to the agent as old and new text, so it can change the source. When the new text appears in the file, the plugin marks the change as done.
+- **Write to file** puts your text changes straight into the HTML file. It warns you when a build probably creates the file, because the next build would overwrite the change.
 - Numbered pins on the page. Click a pin to edit or delete its comment.
 - **Add to prompt** puts the new comments into the thread composer as one block. **Send** also sends the message.
 - Comments stay with the file, so the pins come back when you open the page again.

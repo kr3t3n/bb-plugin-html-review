@@ -9,6 +9,12 @@ A bb file opener for `.html` and `.htm` files. It shows the page in a sandboxed 
 - `server.ts` stores comments per file in plugin KV, creates the preview URL with `bb.sdk.files.createPreview` (one-hour TTL), and registers the `bb html-review` CLI.
 - `model.ts` holds the comment schema and the prompt format.
 
+## Text changes
+
+Edit mode makes one text element `contenteditable="plaintext-only"` at a time. A saved change becomes an `edit` comment with `before` and `after` text (whitespace collapsed). The layer shows pending changes again after a reload, reverts them when you delete them, and reports `applied` when the page already shows the new text.
+
+`apply_edits` (server) writes changes straight to the file. Each old text must appear exactly once as plain text. Runs of whitespace match any whitespace, and HTML-escaped forms such as `&amp;` match too. The write uses a SHA-256 compare-and-swap. `edit_target_info` warns when the file sits in an `out/`, `dist/` or `build/` folder, or next to a build script.
+
 ## Comment status
 
 `new` → `in prompt` (Add to prompt) → `sent` (Send) → `resolved`. The agent resolves comments with `bb html-review resolve <path> <n...> --note "..."`; the prompt block ends with that command. The panel listens to the `comments-changed` realtime signal, so pins turn green while you watch.

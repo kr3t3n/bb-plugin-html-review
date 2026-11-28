@@ -88,9 +88,11 @@ const MODES: { mode: ReviewMode; label: string; icon: string; hint: string }[] =
   { mode: "element", label: "Element", icon: "Target", hint: "Click an element to comment on it" },
   { mode: "text", label: "Text", icon: "AlignLeft", hint: "Select text to comment on it" },
   { mode: "area", label: "Area", icon: "Square", hint: "Drag a box to comment on an area" },
+  { mode: "edit", label: "Edit", icon: "Edit", hint: "Click text to change it. Enter saves, Shift+Enter adds a line, Escape undoes" },
 ];
 
-const KIND_LABEL: Record<CommentKind, string> = { element: "Element", text: "Text", area: "Area" };
+const KIND_LABEL: Record<CommentKind, string> = { element: "Element", text: "Text", area: "Area", edit: "Text change" };
+const norm = (s: string | undefined) => (s ?? "").replace(/\s+/g, " ").trim();
 const STATUS_LABEL: Record<ReviewComment["status"], string> = {
   draft: "new",
   added: "in prompt",
@@ -234,7 +236,7 @@ function HtmlReviewOpener({ path, source: rawSource, Original }: PluginFileOpene
           postToFrame({ type: "visibility", hidden });
           return;
         case "mode":
-          if (data.mode === "browse" || data.mode === "element" || data.mode === "text" || data.mode === "area") {
+          if (data.mode === "browse" || data.mode === "element" || data.mode === "text" || data.mode === "area" || data.mode === "edit") {
             setMode(data.mode);
           }
           return;
@@ -267,7 +269,10 @@ function HtmlReviewOpener({ path, source: rawSource, Original }: PluginFileOpene
           save(
             current.map((c) =>
               c.id === data.id
-                ? reopenAsDraft({ ...c, comment: text }, data.send === true || c.status === "sent" || c.status === "resolved")
+                ? reopenAsDraft(
+                    { ...c, comment: text, ...(c.kind === "edit" ? { after: text } : {}) },
+                    data.send === true || c.status === "sent" || c.status === "resolved",
+                  )
                 : c,
             ),
           );
@@ -277,6 +282,59 @@ function HtmlReviewOpener({ path, source: rawSource, Original }: PluginFileOpene
         case "delete":
           save(current.filter((c) => c.id !== data.id));
           return;
+        case "edit": {
+          const before = typeof data.before === "string" ? data.before.slice(0, 4000) : null;
+          const after = typeof data.after === "string" ? data.after.slice(0, 4000) : null;
+          const anchor = data.anchor as ReviewComment["anchor"] | undefined;
+          if (before === null || after === null || !anchor || !anchor.selector) return;
+          const existing = current.find(
+            (c) => c.kind === "edit" && c.status !== "resolved" && c.anchor.selector === anchor.selector,
+          );
+          const now = Date.now();
+          if (existing) {
+            if (norm(after) === norm(existing.before)) {
+              save(current.filter((c) => c.id !== existing.id));
+            } else {
+              save(
+                current.map((c) =>
+                  c.id === existing.id
+                    ? { ...c, after, comment: after || "(remove the text)", anchor: { ...anchor, text: c.anchor.text }, status: "draft", updatedAt: now }
+                    : c,
+                ),
+              );
+            }
+            return;
+          }
+          if (current.length >= MAX_COMMENTS) {
+            toast.error(`HTML Review keeps at most ${MAX_COMMENTS} comments per file.`);
+            return;
+          }
+          save([
+            ...current,
+            {
+              id: randomId(),
+              n: current.reduce((m, c) => Math.max(m, c.n), 0) + 1,
+              kind: "edit",
+              comment: after || "(remove the text)",
+              before,
+              after,
+              anchor,
+              status: "draft",
+              createdAt: now,
+              updatedAt: now,
+            },
+          ]);
+          return;
+        }
+        case "applied":
+          save(
+            current.map((c) =>
+              c.id === data.id && c.status !== "resolved"
+                ? { ...c, status: "resolved", resolution: "The new text is in the file.", resolvedAt: Date.now(), updatedAt: Date.now() }
+                : c,
+            ),
+          );
+          return;
       }
     };
     window.addEventListener("message", onMessage);
@@ -285,6 +343,51 @@ function HtmlReviewOpener({ path, source: rawSource, Original }: PluginFileOpene
 
   const pending = comments.filter((c) => c.status === "draft");
   const openCount = comments.filter((c) => c.status !== "resolved").length;
+  const openEdits = comments.filter((c) => c.kind === "edit" && c.status !== "resolved");
+  const [writeCheck, setWriteCheck] = useState<{ hint: string | null; reason: string | null } | null>(null);
+  const [writing, setWriting] = useState(false);
+  const askWrite = async () => {
+    const info = await rpc.call("edit_target_info", { path, source }).catch((e) => ({
+      writable: false,
+      generatedHint: null,
+      reason: e instanceof Error ? e.message : String(e),
+    }));
+    setWriteCheck({ hint: info.generatedHint, reason: info.writable ? null : info.reason ?? "The file cannot be written." });
+  };
+  const writeEdits = async () => {
+    const edits = latest.current.filter((c) => c.kind === "edit" && c.status !== "resolved");
+    if (edits.length === 0) return;
+    setWriting(true);
+    try {
+      const res = await rpc.call("apply_edits", {
+        path,
+        source,
+        edits: edits.map((c) => ({ id: c.id, before: c.before ?? "", after: c.after ?? "" })),
+      });
+      const ok = new Set(res.results.filter((r) => r.ok).map((r) => r.id));
+      const failed = res.results.filter((r) => !r.ok);
+      if (res.written && ok.size > 0) {
+        save(
+          latest.current.map((c) =>
+            ok.has(c.id)
+              ? { ...c, status: "resolved" as const, resolution: "Written to the file.", resolvedBy: "user" as const, resolvedAt: Date.now(), updatedAt: Date.now() }
+              : c,
+          ),
+        );
+        toast(`Wrote ${ok.size} ${ok.size === 1 ? "change" : "changes"} to ${path}.`);
+        setReloadKey((k) => k + 1);
+      }
+      for (const f of failed) {
+        const c = latest.current.find((x) => x.id === f.id);
+        toast.error(`#${c?.n ?? "?"} was not written: ${f.reason ?? "unknown reason"}`);
+      }
+      setWriteCheck(null);
+    } catch (e) {
+      toast.error(`The changes were not written: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setWriting(false);
+    }
+  };
   const toggleResolved = (id: string) =>
     save(
       latest.current.map((c) =>
@@ -361,6 +464,18 @@ function HtmlReviewOpener({ path, source: rawSource, Original }: PluginFileOpene
           ))}
         </div>
         <div className="ml-auto flex items-center gap-1">
+          {openEdits.length > 0 ? (
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 px-2"
+              disabled={writing}
+              onClick={() => void askWrite()}
+            >
+              <Icon name="EditFile" />
+              Write {openEdits.length} to file
+            </Button>
+          ) : null}
           <Button
             variant="ghost"
             size="icon"
@@ -414,6 +529,28 @@ function HtmlReviewOpener({ path, source: rawSource, Original }: PluginFileOpene
           {MODES.find((m) => m.mode === mode)?.hint}. Press Escape to return to browsing.
         </div>
       ) : null}
+      {writeCheck !== null ? (
+        <div className="flex flex-wrap items-center gap-2 border-b border-border bg-muted/40 px-3 py-2 text-xs">
+          {writeCheck.reason !== null ? (
+            <span className="text-destructive">{writeCheck.reason}</span>
+          ) : (
+            <span className="min-w-0 flex-1 text-foreground">
+              Write {openEdits.length} {openEdits.length === 1 ? "change" : "changes"} straight to <code>{path}</code>?
+              {writeCheck.hint ? <span className="block text-[#b45309]">{writeCheck.hint} The next build will overwrite direct changes. Send them to the agent instead to change the source.</span> : null}
+            </span>
+          )}
+          <div className="ml-auto flex gap-1">
+            {writeCheck.reason === null ? (
+              <Button size="sm" className="h-7 px-2" disabled={writing} onClick={() => void writeEdits()}>
+                {writing ? "Writing…" : "Write to file"}
+              </Button>
+            ) : null}
+            <Button variant="ghost" size="sm" className="h-7 px-2" onClick={() => setWriteCheck(null)}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      ) : null}
       <div className="relative min-h-0 flex-1">
         {loadError !== null ? (
           <div role="alert" className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-sm">
@@ -463,9 +600,16 @@ function HtmlReviewOpener({ path, source: rawSource, Original }: PluginFileOpene
                     className="min-w-0 flex-1 text-left"
                     onClick={() => postToFrame({ type: "focus", id: c.id })}
                   >
-                    <span className={cn("block whitespace-pre-wrap", c.status === "resolved" ? "text-muted-foreground line-through decoration-1" : "text-foreground")}>
-                      {c.comment}
-                    </span>
+                    {c.kind === "edit" ? (
+                      <span className="block whitespace-pre-wrap">
+                        <span className="text-muted-foreground line-through decoration-1">{c.before}</span>{" "}
+                        <span className={c.status === "resolved" ? "text-muted-foreground" : "text-foreground"}>{c.after || "(removed)"}</span>
+                      </span>
+                    ) : (
+                      <span className={cn("block whitespace-pre-wrap", c.status === "resolved" ? "text-muted-foreground line-through decoration-1" : "text-foreground")}>
+                        {c.comment}
+                      </span>
+                    )}
                     {c.status === "resolved" && c.resolution ? (
                       <span className="mt-0.5 block whitespace-pre-wrap text-xs text-[#12a150]">
                         {c.resolvedBy === "agent" ? "Agent: " : ""}

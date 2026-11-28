@@ -16,12 +16,15 @@ Review comments on `yes/product/roadmap/out/page.html` (HTML Review, 2 comments)
    > Use the word "lead" only once.
 ```
 
+- `text change` items come from the user's Edit mode. They give the element selector, the old text (`- old:`) and the new text (`+ new:`). Replace the old text with the new text in the source. The old text is the element's visible text with whitespace collapsed, so the source can have line breaks or entities such as `&amp;` in it.
 - `element` comments give a CSS selector, the element's text and the nearest heading.
 - `text` comments give the quoted text and the element that contains it.
 - `area` comments give a box in page pixels and the selectors it covers.
 - Coordinates are page coordinates at the user's panel width. Use them only to tell nearby comments apart.
 
 Find the element in the source file by its selector, text or quote. If the HTML is generated (for example by a `build.py` from a `src/` file), edit the source and rebuild. Do not edit only the generated output.
+
+If the HTML is generated, the user's own "Write to file" button would change only the output. That is why text changes usually come to you: apply them to the source and rebuild.
 
 ## Mark comments as resolved
 

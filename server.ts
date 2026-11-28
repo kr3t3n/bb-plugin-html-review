@@ -42,6 +42,22 @@ export const rpcContract = defineRpcContract({
     input: fileRef,
     output: z.object({ baseHref: z.string().nullable(), reason: z.string().nullable() }),
   },
+  edit_target_info: {
+    input: fileRef,
+    output: z.object({ writable: z.boolean(), generatedHint: z.string().nullable(), reason: z.string().nullable() }),
+  },
+  apply_edits: {
+    input: fileRef.extend({
+      edits: z
+        .array(z.object({ id: z.string().max(64), before: z.string().max(4000), after: z.string().max(4000) }))
+        .min(1)
+        .max(200),
+    }),
+    output: z.object({
+      results: z.array(z.object({ id: z.string(), ok: z.boolean(), reason: z.string().nullable() })),
+      written: z.boolean(),
+    }),
+  },
 });
 
 interface StoredFile {
@@ -62,6 +78,31 @@ function encodeSegments(relative: string): string {
     .map(encodeURIComponent)
     .join("/");
 }
+
+const escapeHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** A pattern for `text` as it may appear in HTML source: any run of whitespace matches any other. */
+function sourcePattern(text: string): RegExp | null {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return null;
+  return new RegExp(words.map(escapeRegExp).join("\\s+"), "g");
+}
+
+/** Replace `before` with `after` once in `html`, or explain why not. */
+export function replaceOnce(html: string, before: string, after: string): { html: string } | { reason: string } {
+  for (const candidate of [before, escapeHtml(before)]) {
+    const pattern = sourcePattern(candidate);
+    if (!pattern) return { reason: "The old text is empty." };
+    const matches = html.match(pattern);
+    if (!matches || matches.length === 0) continue;
+    if (matches.length > 1) return { reason: `The old text appears ${matches.length} times in the file.` };
+    return { html: html.replace(pattern, () => escapeHtml(after)) };
+  }
+  return { reason: "The old text is not in the file as plain text. It may span tags, or a build may create it." };
+}
+
+const GENERATED_DIRS = new Set(["out", "dist", "build", "_site", "public", ".next", ".output"]);
 
 export default async function plugin(bb: BbPluginApi) {
   async function readFile(path: string, source: FileSource): Promise<StoredFile | null> {
@@ -85,18 +126,23 @@ export default async function plugin(bb: BbPluginApi) {
   async function locate(
     path: string,
     source: FileSource,
-  ): Promise<{ hostId: string | undefined; root: string; relativeDir: string } | string> {
+  ): Promise<{ hostId: string | undefined; root: string; relativeDir: string; filePath: string } | string> {
     const clean = path.replace(/^\/+/u, "");
     if (source.kind === "thread-storage") {
       if (!source.threadId) return "The file has no thread.";
       const loc = await bb.sdk.threads.storageLocation({ threadId: source.threadId });
-      return { hostId: loc.hostId, root: loc.storageRootPath, relativeDir: posix.dirname(clean) };
+      return {
+        hostId: loc.hostId,
+        root: loc.storageRootPath,
+        relativeDir: posix.dirname(clean),
+        filePath: posix.join(loc.storageRootPath, clean),
+      };
     }
     if (source.kind === "workspace") {
       if (!source.environmentId) return "Project files without an environment have no preview root.";
       const env = await bb.sdk.environments.get({ environmentId: source.environmentId });
       if (!env.path) return "The environment has no path.";
-      return { hostId: env.hostId, root: env.path, relativeDir: posix.dirname(clean) };
+      return { hostId: env.hostId, root: env.path, relativeDir: posix.dirname(clean), filePath: posix.join(env.path, clean) };
     }
     // Host files: the path is absolute on the thread's host.
     if (!path.startsWith("/")) return "The host path is not absolute.";
@@ -107,7 +153,7 @@ export default async function plugin(bb: BbPluginApi) {
         hostId = (await bb.sdk.environments.get({ environmentId: thread.environmentId })).hostId;
       }
     }
-    return { hostId, root: posix.dirname(path), relativeDir: "." };
+    return { hostId, root: posix.dirname(path), relativeDir: ".", filePath: path };
   }
 
   bb.rpc.register(rpcContract, {
@@ -134,6 +180,66 @@ export default async function plugin(bb: BbPluginApi) {
       }
       files.sort((a, b) => b.updatedAt - a.updatedAt);
       return { files };
+    },
+    edit_target_info: async ({ path, source }) => {
+      try {
+        const where = await locate(path, source);
+        if (typeof where === "string") return { writable: false, generatedHint: null, reason: where };
+        const parts = where.filePath.split("/");
+        const genDir = parts.slice(0, -1).find((p) => GENERATED_DIRS.has(p));
+        let hint: string | null = genDir ? `The file is inside a \`${genDir}/\` folder, so a build probably creates it.` : null;
+        // A build script next to the file, or one level up, is a strong sign.
+        for (const dir of [posix.dirname(where.filePath), posix.dirname(posix.dirname(where.filePath))]) {
+          for (const name of ["build.py", "build.js", "build.mjs", "build.sh", "Makefile"]) {
+            try {
+              await bb.sdk.files.read({ hostId: where.hostId, path: posix.join(dir, name) });
+              hint = `A build script (\`${posix.join(posix.relative(where.root, dir) || ".", name)}\`) sits near this file, so a build probably creates it.`;
+              break;
+            } catch {
+              /* not there */
+            }
+          }
+          if (hint && hint.startsWith("A build script")) break;
+        }
+        return { writable: true, generatedHint: hint, reason: null };
+      } catch (error) {
+        return { writable: false, generatedHint: null, reason: error instanceof Error ? error.message : String(error) };
+      }
+    },
+    apply_edits: async ({ path, source, edits }) => {
+      const where = await locate(path, source);
+      if (typeof where === "string") {
+        return { written: false, results: edits.map((e) => ({ id: e.id, ok: false, reason: where })) };
+      }
+      const file = await bb.sdk.files.read({ hostId: where.hostId, path: where.filePath, rootPath: where.root });
+      const raw = file as unknown as { content: string; contentEncoding?: string; sha256: string };
+      let html = raw.contentEncoding === "base64" ? Buffer.from(raw.content, "base64").toString("utf8") : raw.content;
+      const results: { id: string; ok: boolean; reason: string | null }[] = [];
+      for (const edit of edits) {
+        const out = replaceOnce(html, edit.before, edit.after);
+        if ("html" in out) {
+          html = out.html;
+          results.push({ id: edit.id, ok: true, reason: null });
+        } else {
+          results.push({ id: edit.id, ok: false, reason: out.reason });
+        }
+      }
+      if (!results.some((r) => r.ok)) return { written: false, results };
+      const saved = await bb.sdk.files.write({
+        hostId: where.hostId,
+        path: where.filePath,
+        rootPath: where.root,
+        content: html,
+        expectedSha256: raw.sha256,
+      });
+      if ((saved as { outcome?: string }).outcome === "conflict") {
+        return {
+          written: false,
+          results: edits.map((e) => ({ id: e.id, ok: false, reason: "The file changed while writing. Reload the page and try again." })),
+        };
+      }
+      bb.log.info(`apply_edits wrote ${results.filter((r) => r.ok).length} edit(s) to ${where.filePath}`);
+      return { written: true, results };
     },
     preview_base: async ({ path, source }) => {
       try {

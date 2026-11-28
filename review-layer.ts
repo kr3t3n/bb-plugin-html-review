@@ -7,7 +7,7 @@
 // this layer draws whatever the panel sends and reports new targets.
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-export type ReviewMode = "browse" | "element" | "text" | "area";
+export type ReviewMode = "browse" | "element" | "text" | "area" | "edit";
 
 export function reviewLayer(nonce: string): void {
   const w: any = window;
@@ -51,6 +51,12 @@ export function reviewLayer(nonce: string): void {
   .area.resolved{border-color:#12a150;background:rgba(18,161,80,.05)}
   .hl.resolved{background:rgba(18,161,80,.18)}
   .hidden{display:none}
+  .editmark{position:absolute;pointer-events:none;border-bottom:2px dashed #6d5dfc;background:rgba(109,93,252,.07);border-radius:2px}
+  .editmark.added{border-color:#d69600;background:rgba(214,150,0,.07)}.editmark.sent{border-color:#8a8a8a;background:rgba(150,150,150,.06)}
+  .editmark.resolved{border-color:#12a150;background:transparent}
+  .pin.edit{background:#fff;color:#6d5dfc;border:2px solid #6d5dfc;line-height:18px}
+  .pin.edit.added{color:#d69600;border-color:#d69600}.pin.edit.sent{color:#8a8a8a;border-color:#8a8a8a}
+  .pin.edit.resolved{background:#12a150;color:#fff;border:0;line-height:20px}
   .pin.flash{animation:fl 1.1s ease-out 1}
   @keyframes fl{0%{transform:scale(1.8)}100%{transform:scale(1)}}
   .capture{position:fixed;inset:0;cursor:crosshair;pointer-events:auto;background:transparent}
@@ -230,7 +236,7 @@ export function reviewLayer(nonce: string): void {
   const resolve = (c: any) => {
     const a = c.anchor;
     try {
-      if (c.kind === "element" && a.selector) {
+      if ((c.kind === "element" || c.kind === "edit") && a.selector) {
         const el = doc.querySelector(a.selector);
         if (el) return { rect: docRect(el.getBoundingClientRect()), rects: null };
       }
@@ -251,6 +257,125 @@ export function reviewLayer(nonce: string): void {
     return { rect: a.rect, rects: a.rects || null };
   };
 
+  // ---------- text editing ----------
+  const norm = (s: string | null | undefined) => (s || "").replace(/\s+/g, " ").trim();
+  const snapshots = new Map<string, string>(); // selector -> original innerHTML
+  const liveEdited = new Set<string>(); // selectors that show new text because of this page load
+  const pendingEdits = new Set<string>(); // selectors posted but not yet in the comment list
+  const appliedReported = new Set<string>();
+  let editing: { el: HTMLElement; selector: string; before: string; html: string; outline: string; offset: string; ce: string | null } | null = null;
+  const NOT_EDITABLE = /^(SCRIPT|STYLE|TEXTAREA|INPUT|SELECT|OPTION|SVG|CANVAS|VIDEO|AUDIO|IFRAME|IMG|HTML|BODY)$/;
+  const editTarget = (start: Element | null): HTMLElement | null => {
+    let el: Element | null = start;
+    while (el && el !== doc.body && el !== doc.documentElement) {
+      if (isOurs(el) || NOT_EDITABLE.test(el.tagName.toUpperCase())) return null;
+      const hasText = Array.from(el.childNodes).some((n) => n.nodeType === 3 && (n.textContent || "").trim() !== "");
+      if (hasText) return el as HTMLElement;
+      el = el.parentElement;
+    }
+    return null;
+  };
+  const startEdit = (el: HTMLElement, x: number, y: number) => {
+    if (editing) finishEdit(true);
+    const selector = selectorOf(el);
+    if (!snapshots.has(selector)) snapshots.set(selector, el.innerHTML);
+    editing = {
+      el,
+      selector,
+      before: norm(el.innerText),
+      html: el.innerHTML,
+      outline: el.style.outline,
+      offset: el.style.outlineOffset,
+      ce: el.getAttribute("contenteditable"),
+    };
+    el.setAttribute("contenteditable", "plaintext-only");
+    if (el.contentEditable !== "plaintext-only") el.setAttribute("contenteditable", "true");
+    el.style.outline = "2px solid #6d5dfc";
+    el.style.outlineOffset = "2px";
+    el.focus();
+    const caret = (doc as any).caretRangeFromPoint ? (doc as any).caretRangeFromPoint(x, y) : null;
+    if (caret && el.contains(caret.startContainer)) {
+      const s = window.getSelection();
+      s?.removeAllRanges();
+      s?.addRange(caret);
+    }
+  };
+  const finishEdit = (save: boolean) => {
+    const ed = editing;
+    if (!ed) return;
+    editing = null;
+    if (ed.ce === null) ed.el.removeAttribute("contenteditable");
+    else ed.el.setAttribute("contenteditable", ed.ce);
+    ed.el.style.outline = ed.outline;
+    ed.el.style.outlineOffset = ed.offset;
+    const after = norm(ed.el.innerText);
+    if (!save) {
+      ed.el.innerHTML = ed.html;
+      return;
+    }
+    if (after === ed.before) return;
+    liveEdited.add(ed.selector);
+    pendingEdits.add(ed.selector);
+    const anchor = { ...elementAnchor(ed.el), text: ed.before.slice(0, 220) };
+    post({ type: "edit", anchor, before: ed.before, after });
+  };
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      if (!editing || !editing.el.contains(e.target as Node)) return;
+      e.stopImmediatePropagation();
+      if (e.isComposing) return;
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        finishEdit(true);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        finishEdit(false);
+      }
+    },
+    true,
+  );
+  const syncEdits = () => {
+    const live = new Set<string>();
+    for (const c of comments) {
+      if (c.kind !== "edit" || !c.anchor || !c.anchor.selector) continue;
+      const sel = c.anchor.selector;
+      live.add(sel);
+      pendingEdits.delete(sel);
+      let el: HTMLElement | null = null;
+      try {
+        el = doc.querySelector(sel) as HTMLElement | null;
+      } catch {
+        el = null;
+      }
+      if (!el || (editing && editing.el === el)) continue;
+      const cur = norm(el.innerText);
+      if (c.status === "resolved") continue;
+      if (cur === norm(c.after) && !liveEdited.has(sel)) {
+        if (!appliedReported.has(c.id)) {
+          appliedReported.add(c.id);
+          post({ type: "applied", id: c.id });
+        }
+      } else if (cur === norm(c.before) && el.children.length === 0) {
+        if (!snapshots.has(sel)) snapshots.set(sel, el.innerHTML);
+        el.textContent = c.after;
+        liveEdited.add(sel);
+      }
+    }
+    // Revert edits that were deleted from the list.
+    for (const [sel, html] of Array.from(snapshots.entries())) {
+      if (live.has(sel) || pendingEdits.has(sel) || (editing && editing.selector === sel)) continue;
+      try {
+        const el = doc.querySelector(sel) as HTMLElement | null;
+        if (el && liveEdited.has(sel)) el.innerHTML = html;
+      } catch {
+        /* ignore */
+      }
+      snapshots.delete(sel);
+      liveEdited.delete(sel);
+    }
+  };
+
   // ---------- rendering ----------
   const box = (cls: string, r: any) => {
     const d = doc.createElement("div");
@@ -263,18 +388,20 @@ export function reviewLayer(nonce: string): void {
   };
   const render = () => {
     mount();
+    syncEdits();
     marks.textContent = "";
     for (const c of comments) {
       const { rect, rects } = resolve(c);
       const st = c.status === "draft" ? "" : " " + c.status;
       if (c.kind === "element") marks.appendChild(box("outline" + st, rect));
+      if (c.kind === "edit") marks.appendChild(box("editmark" + st, rect));
       if (c.kind === "area") marks.appendChild(box("area" + st, rect));
       if (c.kind === "text") {
         const hl = c.status === "sent" || c.status === "resolved" ? " " + c.status : "";
         for (const r of rects || [rect]) marks.appendChild(box("hl" + hl, r));
       }
       const pin = doc.createElement("div");
-      pin.className = "pin" + st;
+      pin.className = "pin" + (c.kind === "edit" ? " edit" : "") + st;
       pin.textContent = c.status === "resolved" ? "✓" : String(c.n);
       pin.title = c.status === "resolved"
         ? `#${c.n} resolved${c.resolution ? ": " + c.resolution : ""}\n${c.comment}`
@@ -291,8 +418,14 @@ export function reviewLayer(nonce: string): void {
           id: c.id,
           draft: null,
           at: { x: px, y: py + 14 },
-          value: c.comment,
-          label: c.status === "resolved" ? `#${c.n} · resolved${c.resolution ? ": " + c.resolution : ""}` : `#${c.n} · ${c.kind}`,
+          value: c.kind === "edit" ? c.after ?? c.comment : c.comment,
+          label:
+            c.status === "resolved"
+              ? `#${c.n} · resolved${c.resolution ? ": " + c.resolution : ""}`
+              : c.kind === "edit"
+                ? `#${c.n} · was “${(c.before || "").slice(0, 50)}${(c.before || "").length > 50 ? "…" : ""}”`
+                : `#${c.n} · ${c.kind}`,
+          deleteLabel: c.kind === "edit" ? "Revert" : "Delete",
         });
       });
       marks.appendChild(pin);
@@ -317,7 +450,7 @@ export function reviewLayer(nonce: string): void {
     pop = null;
     open = null;
   };
-  const openPopover = (opts: { id: string | null; draft: any | null; at: { x: number; y: number }; value: string; label: string }) => {
+  const openPopover = (opts: { id: string | null; draft: any | null; at: { x: number; y: number }; value: string; label: string; deleteLabel?: string }) => {
     closePopover();
     open = { id: opts.id, draft: opts.draft };
     pop = doc.createElement("div");
@@ -325,7 +458,7 @@ export function reviewLayer(nonce: string): void {
     const maxX = window.scrollX + doc.documentElement.clientWidth - 310;
     pop.style.left = Math.max(window.scrollX + 8, Math.min(opts.at.x, maxX)) + "px";
     pop.style.top = Math.max(window.scrollY + 8, opts.at.y + 8) + "px";
-    pop.innerHTML = `<div class="k"></div><textarea placeholder="Write a comment for the agent"></textarea><div class="row"><button class="p" data-a="save">${opts.id ? "Save" : "Comment"}</button><button data-a="cancel">Cancel</button>${opts.id ? '<button class="d" data-a="delete">Delete</button>' : ""}</div><div class="keys"></div>`;
+    pop.innerHTML = `<div class="k"></div><textarea placeholder="Write a comment for the agent"></textarea><div class="row"><button class="p" data-a="save">${opts.id ? "Save" : "Comment"}</button><button data-a="cancel">Cancel</button>${opts.id ? `<button class="d" data-a="delete">${opts.deleteLabel || "Delete"}</button>` : ""}</div><div class="keys"></div>`;
     (pop.querySelector(".k") as HTMLElement).textContent = opts.label;
     const mac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
     (pop.querySelector(".keys") as HTMLElement).textContent = mac
@@ -395,6 +528,7 @@ export function reviewLayer(nonce: string): void {
     hover.style.display = "none";
   };
   const setMode = (next: ReviewMode, fromInside = false) => {
+    if (next !== "edit" && editing) finishEdit(true);
     mode = next;
     hideHover();
     if (capture) {
@@ -407,7 +541,7 @@ export function reviewLayer(nonce: string): void {
       wireArea(capture);
       ui.insertBefore(capture, ui.firstChild);
     }
-    doc.documentElement.style.cursor = mode === "element" ? "crosshair" : mode === "text" ? "text" : "";
+    doc.documentElement.style.cursor = mode === "element" ? "crosshair" : mode === "text" || mode === "edit" ? "text" : "";
     if (fromInside) post({ type: "mode", mode });
   };
 
@@ -415,21 +549,22 @@ export function reviewLayer(nonce: string): void {
   window.addEventListener(
     "mousemove",
     (e) => {
-      if (mode !== "element" || open) return;
-      const el = e.target as Element;
-      if (!el || isOurs(el) || el === doc.documentElement) return hideHover();
+      if ((mode !== "element" && mode !== "edit") || open) return;
+      const el = (mode === "edit" ? editTarget(e.target as Element) : (e.target as Element)) as Element | null;
+      if (!el || isOurs(el) || el === doc.documentElement || (editing && editing.el === el)) return hideHover();
       const r = docRect(el.getBoundingClientRect());
       hover.style.display = "block";
       hover.style.left = r.x + "px";
       hover.style.top = r.y + "px";
       hover.style.width = r.w + "px";
       hover.style.height = r.h + "px";
-      (hover.firstElementChild as HTMLElement).textContent = describeEl(el);
+      (hover.firstElementChild as HTMLElement).textContent = mode === "edit" ? "Edit text · " + describeEl(el) : describeEl(el);
     },
     true,
   );
   const block = (e: Event) => {
-    if (mode !== "element" || inPop(e) || isOurs(e.target)) return;
+    if ((mode !== "element" && mode !== "edit") || inPop(e) || isOurs(e.target)) return;
+    if (mode === "edit" && editing && editing.el.contains(e.target as Node)) return;
     e.preventDefault();
     e.stopPropagation();
   };
@@ -440,6 +575,17 @@ export function reviewLayer(nonce: string): void {
     "click",
     (e) => {
       if (inPop(e)) return;
+      if (mode === "edit" && !isOurs(e.target)) {
+        if (editing && editing.el.contains(e.target as Node)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (editing) finishEdit(true);
+        const target = editTarget(e.target as Element);
+        if (!target) return;
+        hideHover();
+        startEdit(target, (e as MouseEvent).clientX, (e as MouseEvent).clientY);
+        return;
+      }
       if (mode === "element" && !isOurs(e.target)) {
         e.preventDefault();
         e.stopPropagation();
@@ -529,7 +675,7 @@ export function reviewLayer(nonce: string): void {
   window.addEventListener(
     "keydown",
     (e) => {
-      if (e.key === "Escape" && !pop && mode !== "browse") setMode("browse", true);
+      if (e.key === "Escape" && !pop && !editing && mode !== "browse") setMode("browse", true);
     },
     true,
   );

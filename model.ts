@@ -26,7 +26,7 @@ export const anchorSchema = z.object({
 });
 export type Anchor = z.infer<typeof anchorSchema>;
 
-export const commentKindSchema = z.enum(["element", "text", "area"]);
+export const commentKindSchema = z.enum(["element", "text", "area", "edit"]);
 export type CommentKind = z.infer<typeof commentKindSchema>;
 
 export const commentSchema = z.object({
@@ -36,6 +36,9 @@ export const commentSchema = z.object({
   comment: z.string().trim().min(1).max(MAX_COMMENT_CHARS),
   anchor: anchorSchema,
   status: z.enum(["draft", "added", "sent", "resolved"]),
+  /** Text changes ("edit" comments): the element's text before and after. */
+  before: z.string().max(4000).optional(),
+  after: z.string().max(4000).optional(),
   /** Optional note from whoever marked the comment resolved. */
   resolution: z.string().max(1000).optional(),
   resolvedBy: z.enum(["agent", "user"]).optional(),
@@ -70,6 +73,11 @@ function clip(value: string, max: number): string {
 
 function describeAnchor(kind: CommentKind, anchor: Anchor): string {
   const parts: string[] = [];
+  if (kind === "edit") {
+    parts.push(`text change in \`${anchor.selector ?? anchor.tag ?? "unknown"}\``);
+    if (anchor.heading) parts.push(`under heading "${clip(anchor.heading, 100)}"`);
+    return parts.join("; ");
+  }
   const box = `${Math.round(anchor.rect.w)}×${Math.round(anchor.rect.h)} px at x ${Math.round(anchor.rect.x)}, y ${Math.round(anchor.rect.y)}`;
   if (kind === "element") {
     parts.push(`element \`${anchor.selector ?? anchor.tag ?? "unknown"}\``);
@@ -99,9 +107,20 @@ export function formatCommentsForPrompt(
   ];
   for (const comment of comments) {
     lines.push(`${comment.n}. ${describeAnchor(comment.kind, comment.anchor)}`);
+    if (comment.kind === "edit") {
+      lines.push(`   - old: "${comment.before ?? ""}"`);
+      lines.push(`   + new: "${comment.after ?? ""}"`);
+      continue;
+    }
     for (const line of comment.comment.trim().split("\n")) {
       lines.push(`   > ${line}`);
     }
+  }
+  if (comments.some((c) => c.kind === "edit")) {
+    lines.push(
+      "",
+      "For each text change, replace the old text with the new text in the source. If this HTML is generated, edit its source file and rebuild; do not edit only the output.",
+    );
   }
   lines.push(
     "",
