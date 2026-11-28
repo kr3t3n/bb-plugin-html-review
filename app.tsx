@@ -165,6 +165,8 @@ function HtmlReviewOpener({ path, source: rawSource, Original }: PluginFileOpene
   const [hidden, setHidden] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const frame = useRef<HTMLIFrameElement | null>(null);
+  const deliverRef = useRef<((send: boolean) => Promise<void>) | null>(null);
+  const requestSend = () => setTimeout(() => void deliverRef.current?.(true), 0);
   const nonce = useMemo(() => randomId() + randomId(), [reloadKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const fileUrl = useMemo(() => resolveFileUrl(path, rawSource), [path, rawSource]);
 
@@ -256,6 +258,7 @@ function HtmlReviewOpener({ path, source: rawSource, Original }: PluginFileOpene
             updatedAt: now,
           };
           save([...current, next]);
+          if (data.send === true) requestSend();
           return;
         }
         case "update": {
@@ -263,9 +266,12 @@ function HtmlReviewOpener({ path, source: rawSource, Original }: PluginFileOpene
           if (!text) return;
           save(
             current.map((c) =>
-              c.id === data.id ? reopenAsDraft({ ...c, comment: text }, c.status === "sent" || c.status === "resolved") : c,
+              c.id === data.id
+                ? reopenAsDraft({ ...c, comment: text }, data.send === true || c.status === "sent" || c.status === "resolved")
+                : c,
             ),
           );
+          if (data.send === true) requestSend();
           return;
         }
         case "delete":
@@ -291,6 +297,7 @@ function HtmlReviewOpener({ path, source: rawSource, Original }: PluginFileOpene
     );
 
   const deliver = async (send: boolean) => {
+    const pending = latest.current.filter((c) => c.status === "draft");
     if (pending.length === 0) return;
     const text = formatCommentsForPrompt(path, pending);
     const composer = pickComposer(composers, rawSource.threadId);
@@ -316,6 +323,7 @@ function HtmlReviewOpener({ path, source: rawSource, Original }: PluginFileOpene
       save(latest.current.map((c) => (ids.has(c.id) ? { ...c, status: "added" } : c)));
     }
   };
+  deliverRef.current = deliver;
 
   if (useOriginal) {
     return (

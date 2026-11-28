@@ -63,7 +63,7 @@ export function reviewLayer(nonce: string): void {
   .pop button{border:1px solid #d0d0d6;background:#fff;color:#111;border-radius:7px;font-size:12px;font-weight:600;padding:5px 10px;cursor:pointer}
   .pop button.p{background:#111;color:#fff;border-color:#111}
   .pop button.d{color:#b42318;border-color:transparent;margin-left:auto}
-  .pop .hint{font-size:10.5px;color:#888;margin-left:auto}
+  .pop .keys{font-size:10.5px;color:#888;margin-top:7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   </style><div class="layer" id="marks"></div><div class="layer" id="ui"><div class="hover" id="hover"><b></b></div></div>`;
   const marks = root.getElementById("marks") as HTMLElement;
   const ui = root.getElementById("ui") as HTMLElement;
@@ -325,18 +325,22 @@ export function reviewLayer(nonce: string): void {
     const maxX = window.scrollX + doc.documentElement.clientWidth - 310;
     pop.style.left = Math.max(window.scrollX + 8, Math.min(opts.at.x, maxX)) + "px";
     pop.style.top = Math.max(window.scrollY + 8, opts.at.y + 8) + "px";
-    pop.innerHTML = `<div class="k"></div><textarea placeholder="Write a comment for the agent"></textarea><div class="row"><button class="p" data-a="save">${opts.id ? "Save" : "Comment"}</button><button data-a="cancel">Cancel</button>${opts.id ? '<button class="d" data-a="delete">Delete</button>' : '<span class="hint">Ctrl+Enter</span>'}</div>`;
+    pop.innerHTML = `<div class="k"></div><textarea placeholder="Write a comment for the agent"></textarea><div class="row"><button class="p" data-a="save">${opts.id ? "Save" : "Comment"}</button><button data-a="cancel">Cancel</button>${opts.id ? '<button class="d" data-a="delete">Delete</button>' : ""}</div><div class="keys"></div>`;
     (pop.querySelector(".k") as HTMLElement).textContent = opts.label;
+    const mac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+    (pop.querySelector(".keys") as HTMLElement).textContent = mac
+      ? "↵ save · ⌘↵ save and send · ⇧Tab new line"
+      : "Enter save · Ctrl+Enter save and send · Shift+Tab new line";
     const ta = pop.querySelector("textarea") as HTMLTextAreaElement;
     ta.value = opts.value;
-    const save = () => {
+    const save = (send = false) => {
       const text = ta.value.trim();
       if (!text) {
         ta.focus();
         return;
       }
-      if (open && open.id) post({ type: "update", id: open.id, comment: text });
-      else if (open && open.draft) post({ type: "create", kind: open.draft.kind, anchor: open.draft.anchor, comment: text });
+      if (open && open.id) post({ type: "update", id: open.id, comment: text, send });
+      else if (open && open.draft) post({ type: "create", kind: open.draft.kind, anchor: open.draft.anchor, comment: text, send });
       closePopover();
       clearTemp();
     };
@@ -358,9 +362,21 @@ export function reviewLayer(nonce: string): void {
     }
     pop.addEventListener("keydown", (e) => {
       e.stopPropagation();
-      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      if (e.isComposing) return;
+      const newLine = () => {
         e.preventDefault();
-        save();
+        ta.setRangeText("\n", ta.selectionStart, ta.selectionEnd, "end");
+      };
+      if (e.key === "Tab" && e.shiftKey) {
+        newLine();
+      } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        save(true);
+      } else if (e.key === "Enter" && e.shiftKey) {
+        newLine();
+      } else if (e.key === "Enter" && !e.altKey) {
+        e.preventDefault();
+        save(false);
       } else if (e.key === "Escape") {
         e.preventDefault();
         closePopover();
